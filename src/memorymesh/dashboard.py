@@ -44,9 +44,41 @@ class DashboardHandler(BaseHTTPRequestHandler):
         """Redirect HTTP logs to the module logger."""
         logger.debug(format, *args)
 
+    # -- Security -----------------------------------------------------
+
+    def _reject_foreign_host(self) -> bool:
+        """Reject requests whose ``Host`` header is not a localhost literal.
+
+        Defends against DNS rebinding: a malicious page can rebind its own
+        hostname to ``127.0.0.1`` and reach this localhost-bound server, but
+        the browser still sends that attacker hostname in the ``Host`` header.
+        Only genuine localhost navigations send a localhost ``Host``, so any
+        other value is refused with ``403`` before any data is served.
+
+        Returns:
+            ``True`` if the request was rejected (caller must stop), else
+            ``False``.
+        """
+        host_header = self.headers.get("Host", "")
+        addr = self.server.server_address
+        port = addr[1] if isinstance(addr, tuple) and len(addr) >= 2 else None
+
+        allowed: set[str] = set()
+        for literal in ("127.0.0.1", "localhost", "[::1]"):
+            allowed.add(literal)
+            if port is not None:
+                allowed.add(f"{literal}:{port}")
+
+        if host_header not in allowed:
+            self._send_json({"error": "Forbidden: invalid Host header"}, status=403)
+            return True
+        return False
+
     # noinspection PyPep8Naming
     def do_GET(self) -> None:
         """Handle GET requests."""
+        if self._reject_foreign_host():
+            return
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/")
         query = parse_qs(parsed.query)
@@ -66,6 +98,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
     # noinspection PyPep8Naming
     def do_DELETE(self) -> None:
         """Handle DELETE requests."""
+        if self._reject_foreign_host():
+            return
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/")
 
@@ -78,6 +112,8 @@ class DashboardHandler(BaseHTTPRequestHandler):
     # noinspection PyPep8Naming
     def do_PATCH(self) -> None:
         """Handle PATCH requests."""
+        if self._reject_foreign_host():
+            return
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/")
 

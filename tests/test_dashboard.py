@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import time
 import urllib.error
@@ -346,3 +347,65 @@ class TestNotFound:
         base_url, _, _ = dashboard_server
         status, _ = _get(f"{base_url}/nonexistent")
         assert status == 404
+
+
+# ---------------------------------------------------------------------------
+# Host-header validation (DNS-rebinding defense)
+# ---------------------------------------------------------------------------
+
+
+def _request_with_host(port: int, path: str, host_header: str) -> tuple[int, bytes]:
+    """Send a GET with a forged Host header; return ``(status, body)``."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.putrequest("GET", path, skip_host=True, skip_accept_encoding=True)
+        conn.putheader("Host", host_header)
+        conn.endheaders()
+        resp = conn.getresponse()
+        return resp.status, resp.read()
+    finally:
+        conn.close()
+
+
+class TestHostHeaderValidation:
+    """The dashboard binds to localhost, but without Host-header validation a
+    malicious page can rebind its own hostname to 127.0.0.1 (DNS rebinding) and
+    read the entire memory store. Requests whose Host is not a localhost
+    literal must be rejected."""
+
+    def test_legitimate_localhost_host_is_allowed(self, dashboard_server):
+        _, _, server = dashboard_server
+        port = server.server_address[1]
+        status, _ = _request_with_host(port, "/api/memories?scope=all", f"127.0.0.1:{port}")
+        assert status == 200
+
+    def test_foreign_host_header_is_rejected(self, dashboard_server):
+        _, _, server = dashboard_server
+        port = server.server_address[1]
+        status, body = _request_with_host(port, "/api/memories?scope=all", "attacker.example.com")
+        assert status == 403
+        # The store contents must never be returned to a foreign-Host request.
+        assert b"Test memory" not in body
+
+    def test_foreign_host_cannot_delete(self, dashboard_server):
+        _, mesh, server = dashboard_server
+        port = server.server_address[1]
+        target = mesh.list(limit=1)[0]
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.putrequest(
+                "DELETE",
+                f"/api/memories/{target.id}",
+                skip_host=True,
+                skip_accept_encoding=True,
+            )
+            conn.putheader("Host", "attacker.example.com")
+            conn.endheaders()
+            resp = conn.getresponse()
+            status = resp.status
+            resp.read()
+        finally:
+            conn.close()
+        assert status == 403
+        # The memory must still exist -- the foreign-origin delete was refused.
+        assert mesh.get(target.id) is not None
