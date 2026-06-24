@@ -6,6 +6,7 @@ import pytest
 
 from memorymesh import MemoryMesh
 from memorymesh.contradiction import ConflictMode, _word_overlap, find_contradictions
+from memorymesh.embeddings import EmbeddingProvider
 from memorymesh.memory import Memory
 from memorymesh.store import MemoryStore
 
@@ -291,3 +292,71 @@ class TestConflictMode:
         mem = tmp_mesh.get(mid)
         assert mem is not None
         assert "contradicts" not in mem.metadata
+
+
+class _FixedEmbedder(EmbeddingProvider):
+    """Deterministic embedder mapping exact texts to crafted vectors.
+
+    Lets a test control cosine similarity precisely so the destructive
+    ``on_conflict="update"`` replacement threshold can be exercised without a
+    real embedding model.
+    """
+
+    def __init__(self, vectors: dict[str, list[float]]) -> None:
+        self._vectors = vectors
+
+    def embed(self, text: str) -> list[float]:
+        # Unknown texts get an orthogonal-ish vector so they never collide.
+        return list(self._vectors.get(text, [0.0, 0.0, 1.0]))
+
+    def embed_batch(self, texts: list[str]) -> list[list[float]]:
+        return [self.embed(t) for t in texts]
+
+    def dimension(self) -> int:
+        return 3
+
+
+def _embed_mesh(tmp_path, vectors: dict[str, list[float]]) -> MemoryMesh:
+    return MemoryMesh(
+        path=str(tmp_path / "project" / "memories.db"),
+        global_path=str(tmp_path / "global" / "global.db"),
+        embedding=_FixedEmbedder(vectors),
+    )
+
+
+class TestUpdateDataLoss:
+    """Regression tests: on_conflict='update' must not silently lose distinct
+    memories that are merely topically similar (the embedding-regime data-loss
+    bug). See archive/critique."""
+
+    def test_update_keeps_distinct_but_similar_memory(self, tmp_path):
+        a = "Deploy the web service to us-east-1"
+        b = "Deploy the worker service to eu-west-2"
+        # cosine([1,0,0], [0.8,0.6,0]) == 0.8 -- similar topic, distinct fact.
+        mesh = _embed_mesh(tmp_path, {a: [1.0, 0.0, 0.0], b: [0.8, 0.6, 0.0]})
+        try:
+            id_a = mesh.remember(a)  # default on_conflict="update"
+            id_b = mesh.remember(b)
+            # The distinct memory must survive -- not be silently deleted.
+            assert mesh.count() == 2
+            assert mesh.get(id_a) is not None
+            assert mesh.get(id_b) is not None
+        finally:
+            mesh.close()
+
+    def test_update_still_replaces_near_duplicate(self, tmp_path):
+        a = "The primary database lives in us-east-1"
+        b = "The primary database is located in us-east-1"
+        # cosine([1,0,0], [0.98,0.199,0]) ~= 0.98 -- a genuine near-duplicate.
+        mesh = _embed_mesh(tmp_path, {a: [1.0, 0.0, 0.0], b: [0.98, 0.199, 0.0]})
+        try:
+            id_a = mesh.remember(a)
+            id_b = mesh.remember(b)
+            # Genuine restatement: replacement still happens.
+            assert mesh.count() == 1
+            assert mesh.get(id_a) is None
+            replacement = mesh.get(id_b)
+            assert replacement is not None
+            assert replacement.metadata.get("replaced_memory_id") == id_a
+        finally:
+            mesh.close()

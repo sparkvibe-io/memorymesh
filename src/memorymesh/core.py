@@ -26,6 +26,16 @@ from .store import _DEFAULT_GLOBAL_DB, MemoryStore, migrate_legacy_db
 
 logger = logging.getLogger(__name__)
 
+# Destructive replacement (``on_conflict="update"``) requires a high-confidence
+# near-duplicate, NOT mere topical similarity.  The 0.75 contradiction bar is
+# used only to *flag* a possible conflict; deleting an existing memory on that
+# basis silently loses distinct facts -- especially in the embedding regime,
+# where cosine 0.75 routinely catches related-but-different memories.  Keyword
+# (Jaccard) overlap at 0.75 already implies near-identical wording, so the
+# keyword bar stays where it was to preserve existing behaviour.
+_REPLACE_THRESHOLD_EMBED = 0.92
+_REPLACE_THRESHOLD_KEYWORD = 0.75
+
 
 class MemoryMesh:
     """The SQLite of AI Memory.
@@ -201,10 +211,13 @@ class MemoryMesh:
             redact: If ``True``, automatically redact detected secrets
                 (API keys, tokens, passwords) before storing.
             on_conflict: How to handle contradictions with existing
-                memories.  ``"update"`` (default) replaces the most
-                similar existing memory.  ``"keep_both"`` stores both
-                and flags the contradiction.  ``"skip"`` discards the
-                new memory if a contradiction is found.
+                memories.  ``"update"`` (default) replaces an existing
+                memory only when the new text is a high-confidence
+                near-duplicate; a merely similar but distinct memory is
+                kept rather than silently deleted.  ``"keep_both"``
+                always stores both and flags the contradiction.
+                ``"skip"`` discards the new memory if a contradiction is
+                found.
 
         Returns:
             The unique ID of the newly created memory, or an empty
@@ -304,6 +317,7 @@ class MemoryMesh:
             store=store,
         )
 
+        replaced_id: str | None = None
         if contradictions:
             contradiction_ids = [m.id for m, _ in contradictions]
             logger.warning(
@@ -316,13 +330,27 @@ class MemoryMesh:
                 return ""
 
             if conflict_mode == ConflictMode.UPDATE:
-                most_similar_mem = contradictions[0][0]
-                store.delete(most_similar_mem.id)
-                meta["replaced_memory_id"] = most_similar_mem.id
-                logger.info(
-                    "Will replace memory %s (on_conflict=update)",
-                    most_similar_mem.id,
-                )
+                most_similar_mem, top_similarity = contradictions[0]
+                # Only *replace* (delete) an existing memory when the new text
+                # is a high-confidence near-duplicate.  Below the replace bar
+                # we keep both -- deleting on mere topical similarity is silent,
+                # irreversible data loss.
+                replace_floor = _REPLACE_THRESHOLD_EMBED if emb else _REPLACE_THRESHOLD_KEYWORD
+                if top_similarity >= replace_floor:
+                    replaced_id = most_similar_mem.id
+                    meta["replaced_memory_id"] = replaced_id
+                    logger.info(
+                        "Will replace memory %s (on_conflict=update, similarity=%.3f)",
+                        replaced_id,
+                        top_similarity,
+                    )
+                else:
+                    logger.info(
+                        "Keeping both: top similarity %.3f below replace "
+                        "threshold %.2f (on_conflict=update)",
+                        top_similarity,
+                        replace_floor,
+                    )
 
             # For KEEP_BOTH and UPDATE, flag contradictions in metadata
             meta["contradicts"] = contradiction_ids
@@ -337,7 +365,13 @@ class MemoryMesh:
             scope=scope,
         )
 
+        # Save the new memory FIRST, then delete the superseded one.  This
+        # mirrors the scope-migration ordering in update() so a write failure
+        # can never leave the store having deleted the original without
+        # persisting its replacement.
         store.save(memory)
+        if replaced_id is not None:
+            store.delete(replaced_id)
         logger.debug(
             "Remembered memory %s (%d chars, scope=%s, category=%s, session=%s)",
             memory.id,
